@@ -9,7 +9,7 @@ app = FastAPI(
 @app.get("/")
 def home():
     return {
-        "message": "FastAPI is running on EC2 AMI 3"
+        "message": "FastAPI is running on EC2 AMI 4...."
     }
 
 @app.get("/users/{user_id}")
