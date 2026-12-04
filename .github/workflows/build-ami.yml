@@ -1,0 +1,107 @@
+name: Build FastAPI AMI
+
+# Every push builds a new AMI with this commit baked into /opt/fastapi-app.
+# main/dev -> dev pipeline, prod -> prod pipeline.
+on:
+  push:
+    branches:
+      - main
+      - dev
+      - prod
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: build-ami-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-ami:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Sanity check (app imports)
+        run: |
+          python -m pip install -q -r requirements.txt
+          python -c "import main; print(main.app.title)"
+
+      # Names below are derived from the CDK stack: "<env>-ec2-img-builder-..."
+      - name: Set environment
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == "prod" ]]; then
+            ENV=prod
+            ACCOUNT_ID=533267262529
+          else
+            ENV=dev
+            ACCOUNT_ID=533267262529
+          fi
+          REGION=us-east-1
+          PREFIX="${ENV}-ec2-img-builder"
+          {
+            echo "ENV=${ENV}"
+            echo "AWS_REGION=${REGION}"
+            echo "AWS_ROLE_ARN=arn:aws:iam::${ACCOUNT_ID}:role/${PREFIX}-github-ami-trigger"
+            echo "PIPELINE_ARN=arn:aws:imagebuilder:${REGION}:${ACCOUNT_ID}:image-pipeline/${PREFIX}-fastapi-pipeline"
+            echo "GIT_REF_PARAM=/${PREFIX}/fastapi/git-ref"
+          } >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Pin the build to exactly this commit (the build instance reads it from SSM).
+      - name: Record commit for the build
+        run: |
+          aws ssm put-parameter --name "$GIT_REF_PARAM" --value "$GITHUB_SHA" \
+            --type String --overwrite
+
+      - name: Start Image Builder pipeline
+        id: start
+        run: |
+          IMAGE_ARN=$(aws imagebuilder start-image-pipeline-execution \
+            --image-pipeline-arn "$PIPELINE_ARN" \
+            --query imageBuildVersionArn --output text)
+          echo "Started: $IMAGE_ARN"
+          echo "image_arn=$IMAGE_ARN" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for AMI
+        id: wait
+        env:
+          IMAGE_ARN: ${{ steps.start.outputs.image_arn }}
+        run: |
+          while true; do
+            STATUS=$(aws imagebuilder get-image --image-build-version-arn "$IMAGE_ARN" \
+              --query image.state.status --output text)
+            echo "$(date -u +%H:%M:%S) status: $STATUS"
+            case "$STATUS" in
+              AVAILABLE) break ;;
+              FAILED|CANCELLED|DEPRECATED|DELETED)
+                aws imagebuilder get-image --image-build-version-arn "$IMAGE_ARN" \
+                  --query image.state.reason --output text
+                exit 1 ;;
+            esac
+            sleep 30
+          done
+          AMI_ID=$(aws imagebuilder get-image --image-build-version-arn "$IMAGE_ARN" \
+            --query 'image.outputResources.amis[0].image' --output text)
+          echo "ami_id=$AMI_ID" >> "$GITHUB_OUTPUT"
+          {
+            echo "### FastAPI AMI built (${ENV})"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- AMI: \`${AMI_ID}\`"
+            echo "- Image: \`${IMAGE_ARN}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
