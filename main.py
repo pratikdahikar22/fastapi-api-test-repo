@@ -29,7 +29,7 @@ app = FastAPI(
 @app.get("/")
 def home():
     return {
-        "message": "FastAPI is running on EC2 AMI.... build with updated code 2",
+        "message": "FastAPI is running on EC2 AMI.... build with updated code 3",
         # Test values from .env (SSM /<env>-ec2-img-builder/fastapi/env)
         "app_env": os.getenv("APP_ENV", "not set"),
         "app_message": os.getenv("APP_MESSAGE", "not set"),
